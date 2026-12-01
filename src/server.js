@@ -5,6 +5,8 @@ const http = require("http");
 const { Server } = require("socket.io");
 
 const app = require("./app");
+app.set("trust proxy", 1);
+
 const configurarSockets = require("./realtime/socketServer");
 const { encerrarPools } = require("./config/database");
 

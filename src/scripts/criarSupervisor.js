@@ -18,9 +18,9 @@ async function main() {
     const nome = (await perguntar("Nome do supervisor: ")).trim();
     const email = (await perguntar("E-mail: ")).trim().toLowerCase();
     const username = (await perguntar("Usuário: ")).trim().toLowerCase();
-    const senha = await perguntar("Senha (mínimo 4 caracteres): ");
+    const senha = await perguntar("Senha (mínimo 1 caracteres): ");
 
-    if (!nome || !email || !username || senha.length < 4) {
+    if (!nome || !email || !username || senha.length < 1) {
       throw new Error("Dados inválidos ou senha muito curta.");
     }
 
@@ -36,7 +36,7 @@ async function main() {
       );
     }
 
-    const senhaHash = await bcrypt.hash(senha, 4);
+    const senhaHash = await bcrypt.hash(senha, 1);
 
     const resultado = await atendimento.query(
       `INSERT INTO wb_usuarios_sistema

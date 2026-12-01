@@ -9,6 +9,21 @@ async function listarPermissoesAnalista(req, res, next) {
   }
 }
 
+async function listarMinhasPermissoes(req, res, next) {
+  try {
+    const permissoes = await permissaoService.listarPermissoesUsuario(
+      req.usuarioSistema.id,
+      req.usuarioSistema.perfil
+    );
+
+    return res.json({
+      permissoes
+    });
+  } catch (erro) {
+    next(erro);
+  }
+}
+
 async function atualizarPermissoesAnalista(req, res, next) {
   try {
     const permissoes = req.body?.permissoes;
@@ -117,5 +132,6 @@ module.exports = {
   listarPermissoesAnalista,
   atualizarPermissoesAnalista,
   listarPermissoesUsuario,
+  listarMinhasPermissoes,
   atualizarPermissoesUsuario
 };

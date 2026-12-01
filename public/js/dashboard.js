@@ -126,12 +126,23 @@ async function carregarPerfil() {
 
   elementoNome.textContent = `${nomeExibido} · ${perfilExibido}`;
 
+  // Consulta as permissões efetivas do usuário.
+  let permissoesEfetivas = [];
+
+  if (!ehSupervisor) {
+    const resultadoPermissoes = await API.get("/api/permissoes/minhas");
+
+    permissoesEfetivas = resultadoPermissoes.permissoes || [];
+  }
+
+  const podeVer = (codigo) =>
+    ehSupervisor || permissoesEfetivas.includes(codigo);
+
   const menus = {
     "nav-usuarios": !ehSupervisor,
-    "nav-historico": false,
-    "nav-logs": !ehSupervisor,
-    // Clientes e Permissões ficam disponíveis no painel do Supervisor.
-    "nav-clientes": !ehSupervisor,
+    "nav-historico": !podeVer("historico.visualizar"),
+    "nav-logs": !podeVer("logs.visualizar"),
+    "nav-clientes": !podeVer("clientes.visualizar"),
     "nav-permissoes": !ehSupervisor
   };
 
@@ -1338,7 +1349,7 @@ document.querySelectorAll(".nav-button").forEach((botao) => {
       await carregarLogs();
       return;
     }
- 
+
     if (gerenciandoPermissoes) {
       title.textContent = "Painel de Permissões";
       await carregarConfiguracaoPermissoes();
@@ -1666,7 +1677,7 @@ async function carregarTarefas() {
       meta.append(d);
       const severidade = document.createElement("span");
       severidade.className = `tarefa-severidade tarefa-severidade-${String(t.severidade || "normal").toLowerCase()}`;
-      severidade.textContent = `Severidade: ${({normal:"Normal",moderada:"Moderada",urgente:"Urgente",grave:"Grave"})[t.severidade || "normal"] || "Normal"}`;
+      severidade.textContent = `Severidade: ${({ normal: "Normal", moderada: "Moderada", urgente: "Urgente", grave: "Grave" })[t.severidade || "normal"] || "Normal"}`;
       meta.append(severidade);
 
       let empresa = null;
