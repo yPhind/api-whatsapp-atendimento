@@ -4,9 +4,7 @@
 // Postgres: insere os novos e atualiza os existentes (licenças, chave,
 // limite de NFes e pacotes mudam com o tempo, então não basta copiar os novos).
 //
-// Uso:
-//   npm install node-firebird
-//   node src/services/sync.js
+// Uso avulso: node src/services/sync.js
 
 require("dotenv").config();
 
@@ -28,32 +26,40 @@ const INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS || 300_000);
 let timer = null;
 let rodando = false;
 
-// Tabela e colunas do Firebird.
-// Colunas com null ainda não foram encontradas no Firebird: ficam fora do
-// SELECT e do UPDATE, então o valor que já está no Postgres é preservado.
-const FIREBIRD_TABLE = process.env.FB_TABELA_CLIENTES || "CLIENTES";
-const MAPA = {
-    razao_social: "RAZAO_SOCIAL",          // Razão social
-    nome_fantasia: "FANTASIA",             // Fantasia
-    cnpj: "CNPJ",                          // CNPJ
-    chave: null,                           // Chave (dias) -> também define o status. TODO
-    max_licencas: "NUM_LICENCA",           // Quantidade de licenças (confirmar)
-    quantidade_notas: null,                // Limite de NFes. TODO
-    detalhamento_pacotes: null,            // Pacotes contratados. TODO
-};
+// Clientes com os campos complementares (licenças, chave, limite de notas).
+// Se o cliente tiver mais de uma linha complementar, usa a mais recente.
+const SQL_CLIENTES = `
+    SELECT
+        c.ID_CLIENTE,
+        c.CNPJ,
+        c.RAZAO_SOCIAL,
+        c.FANTASIA,
+        ccc.PRAZO_CHAVE_LIBERACAO AS CHAVE,
+        ccc.MAX_LICENCAS,
+        ccc.QUANTIDADE_NOTAS
+    FROM CLIENTES c
+    LEFT JOIN CLIENTES_CAMPOS_COMPLEMENTARES ccc
+      ON ccc.ID_CLIENTE_CAMPO_COMPLEMENTAR = (
+           SELECT MAX(x.ID_CLIENTE_CAMPO_COMPLEMENTAR)
+             FROM CLIENTES_CAMPOS_COMPLEMENTARES x
+            WHERE x.ID_CLIENTE = c.ID_CLIENTE)
+`;
 
-// Como cada coluna é convertida antes de ir para o Postgres.
-const CONVERSAO = {
-    razao_social: texto,
-    nome_fantasia: texto,
-    cnpj: texto,
-    chave: (v) => (texto(v) === null ? null : inteiro(v)),
-    max_licencas: inteiro,
-    quantidade_notas: inteiro,
-    detalhamento_pacotes: texto,
-};
+// Pacotes contratados por cliente.
+const SQL_PACOTES_CLIENTES = `
+    SELECT cxpd.ID_CLIENTE, pd.ID_PACOTE_DISPONIVEL, TRIM(pd.NOME_PACOTE_DISPONIVEL) AS NOME
+    FROM CLIENTES_X_PACOTES_DISPONIVEIS cxpd
+    JOIN PACOTES_DISPONIVEIS pd ON pd.ID_PACOTE_DISPONIVEL = cxpd.ID_PACOTE_DISPONIVEL
+    ORDER BY cxpd.ID_CLIENTE, pd.NOME_PACOTE_DISPONIVEL
+`;
 
-const COLUNAS_MAPEADAS = Object.keys(MAPA).filter((coluna) => MAPA[coluna]);
+// O que cada pacote inclui. CAST porque DESCRICAO pode ser BLOB, e o
+// node-firebird não lê BLOB depois que a transação da consulta termina.
+const SQL_DETALHES_PACOTES = `
+    SELECT ID_PACOTE_DISPONIVEL, CAST(DESCRICAO AS VARCHAR(1000)) AS DESCRICAO
+    FROM DETALHAMENTOS_PACOTES
+    ORDER BY ID_DETALHEMENTO_PACOTE
+`;
 
 // Abre uma conexão Firebird, executa uma consulta e fecha.
 function firebirdQuery(sql, params = []) {
@@ -61,35 +67,12 @@ function firebirdQuery(sql, params = []) {
         Firebird.attach(firebirdOptions, (err, db) => {
             if (err) return reject(err);
             db.query(sql, params, (err, rows) => {
-                if (err) {
-                    db.detach();
-                    return reject(err);
-                }
-                lerBlobs(rows)
-                    .then(resolve, reject)
-                    .finally(() => db.detach());
+                db.detach();
+                if (err) return reject(err);
+                resolve(rows);
             });
         });
     });
-}
-
-// Campos BLOB SUB_TYPE TEXT chegam como função no node-firebird; lê o conteúdo.
-async function lerBlobs(rows) {
-    for (const row of rows) {
-        for (const [col, valor] of Object.entries(row)) {
-            if (typeof valor !== "function") continue;
-            row[col] = await new Promise((resolve, reject) => {
-                valor((err, _name, emitter) => {
-                    if (err) return reject(err);
-                    const partes = [];
-                    emitter.on("data", (c) => partes.push(c));
-                    emitter.on("end", () => resolve(Buffer.concat(partes).toString("utf8")));
-                    emitter.on("error", reject);
-                });
-            });
-        }
-    }
-    return rows;
 }
 
 function texto(valor) {
@@ -104,65 +87,107 @@ function inteiro(valor) {
     return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
 }
 
-// Converte uma linha do Firebird em um objeto com só as colunas mapeadas.
-function converter(row) {
-    const empresa = {};
-
-    for (const coluna of COLUNAS_MAPEADAS) {
-        empresa[coluna] = CONVERSAO[coluna](row[MAPA[coluna].toLowerCase()]);
+// Agrupa em um Map: chave -> lista de valores.
+function agrupar(rows, chave, valor) {
+    const mapa = new Map();
+    for (const row of rows) {
+        const k = row[chave];
+        if (!mapa.has(k)) mapa.set(k, []);
+        mapa.get(k).push(valor(row));
     }
-
-    empresa.cnpj = (empresa.cnpj || "").replace(/\D/g, "");
-    empresa.razao_social = empresa.razao_social || empresa.nome_fantasia || empresa.cnpj;
-
-    if ("chave" in empresa) {
-        empresa.status = (empresa.chave || 0) > 0 ? "Ativa" : "Inativa";
-    }
-
-    return empresa;
+    return mapa;
 }
 
-// Grava uma empresa no Postgres (insere ou atualiza pelo CNPJ).
-async function gravarEmpresa(db, empresa) {
-    const colunas = Object.keys(empresa);
-    const valores = Object.values(empresa);
-    const parametros = colunas.map((_, i) => `$${i + 1}`);
-    const atualizacoes = colunas
-        .filter((coluna) => coluna !== "cnpj")
-        .map((coluna) => `${coluna} = EXCLUDED.${coluna}`);
+// Monta o texto dos pacotes de um cliente, ex.:
+//   Pacote SAT Bronze
+//   - Nota Fiscal Paulista.
+//   - Relatórios Gerenciais
+function detalharPacotes(pacotes, detalhesPorPacote) {
+    if (pacotes.length === 0) return null;
 
-    await db.query(
-        `INSERT INTO public.wb_empresas (${colunas.join(", ")}, ultima_sincronizacao)
-         VALUES (${parametros.join(", ")}, NOW())
-         ON CONFLICT (cnpj) DO UPDATE SET
-            ${atualizacoes.join(",\n            ")},
-            ultima_sincronizacao = NOW(),
-            atualizado_em = NOW()`,
-        valores
-    );
+    return pacotes
+        .map(({ id, nome }) => {
+            const itens = detalhesPorPacote.get(id) || [];
+            return [nome, ...itens.map((item) => `- ${item}`)].join("\n");
+        })
+        .join("\n\n");
+}
+
+function converter(row, pacotes, detalhesPorPacote) {
+    const cnpj = (texto(row.cnpj) || "").replace(/\D/g, "");
+    const fantasia = texto(row.fantasia);
+    const chave = row.chave === null ? null : inteiro(row.chave);
+
+    return {
+        cnpj,
+        razao_social: texto(row.razao_social) || fantasia || cnpj,
+        nome_fantasia: fantasia,
+        chave,
+        status: (chave || 0) > 0 ? "Ativa" : "Inativa",
+        max_licencas: inteiro(row.max_licencas),
+        // QUANTIDADE_NOTAS vem como "NFe|CTe|NFSe" (ex.: "15|00|00"); usa o limite de NF-e.
+        quantidade_notas: inteiro((texto(row.quantidade_notas) || "").split("|")[0]),
+        pacotes_contratados: pacotes.length,
+        detalhamento_pacotes: detalharPacotes(pacotes, detalhesPorPacote),
+    };
 }
 
 // Executa uma sincronização completa. `db` pode ser o pool ou um client em
-// transação (usado em testes); `limite` restringe quantos clientes lê.
+// transação (para testes); `limite` restringe quantos clientes são lidos.
 async function sincronizar(db = clientes, { limite } = {}) {
-    const first = limite ? `FIRST ${Number(limite)} ` : "";
-    const rows = await firebirdQuery(
-        `SELECT ${first}${COLUNAS_MAPEADAS.map((c) => MAPA[c]).join(", ")} FROM ${FIREBIRD_TABLE}`
+    const sqlClientes = limite
+        ? SQL_CLIENTES.replace("SELECT", `SELECT FIRST ${Number(limite)}`)
+        : SQL_CLIENTES;
+
+    const rows = await firebirdQuery(sqlClientes);
+    const pacotesPorCliente = agrupar(
+        await firebirdQuery(SQL_PACOTES_CLIENTES),
+        "id_cliente",
+        (r) => ({ id: r.id_pacote_disponivel, nome: texto(r.nome) })
+    );
+    const detalhesPorPacote = agrupar(
+        (await firebirdQuery(SQL_DETALHES_PACOTES)).filter((r) => texto(r.descricao)),
+        "id_pacote_disponivel",
+        (r) => texto(r.descricao)
     );
 
     const resultado = { processados: 0, ignorados: 0, cnpjs: [] };
 
     for (const row of rows) {
-        const empresa = converter(row);
+        const pacotes = pacotesPorCliente.get(row.id_cliente) || [];
+        const e = converter(row, pacotes, detalhesPorPacote);
 
-        if (empresa.cnpj.length !== 14) {
+        if (e.cnpj.length !== 14) {
             resultado.ignorados++;
             continue;
         }
 
-        await gravarEmpresa(db, empresa);
+        await db.query(
+            `INSERT INTO public.wb_empresas (
+                cnpj, razao_social, nome_fantasia, chave, status,
+                max_licencas, quantidade_notas, pacotes_contratados,
+                detalhamento_pacotes, ultima_sincronizacao
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+             ON CONFLICT (cnpj) DO UPDATE SET
+                razao_social = EXCLUDED.razao_social,
+                nome_fantasia = EXCLUDED.nome_fantasia,
+                chave = EXCLUDED.chave,
+                status = EXCLUDED.status,
+                max_licencas = EXCLUDED.max_licencas,
+                quantidade_notas = EXCLUDED.quantidade_notas,
+                pacotes_contratados = EXCLUDED.pacotes_contratados,
+                detalhamento_pacotes = EXCLUDED.detalhamento_pacotes,
+                ultima_sincronizacao = NOW(),
+                atualizado_em = NOW()`,
+            [
+                e.cnpj, e.razao_social, e.nome_fantasia, e.chave, e.status,
+                e.max_licencas, e.quantidade_notas, e.pacotes_contratados,
+                e.detalhamento_pacotes,
+            ]
+        );
         resultado.processados++;
-        resultado.cnpjs.push(empresa.cnpj);
+        resultado.cnpjs.push(e.cnpj);
     }
 
     return resultado;
